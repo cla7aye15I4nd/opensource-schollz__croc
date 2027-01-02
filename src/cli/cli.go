@@ -50,8 +50,9 @@ func RunContext(ctx context.Context) (err error) {
 	runtime.GOMAXPROCS(runtime.NumCPU())
 
 	app := newApp()
+	onParsed := app.OnParsed
 	app.OnParsed = func(c *cli.Context) {
-		applyInternalDNS(c)
+		onParsed(c)
 		output, colorEnabled := termui.Output(os.Stderr)
 		showStartupMessage(c, output, colorEnabled, comm.LookupTXTWithProxy)
 	}
@@ -413,49 +414,19 @@ func getReceiveConfigFile(requireValidPath bool) (string, error) {
 	return path.Join(configFile, "receive.json"), nil
 }
 
-func getInternalDNSConfigFile(requireValidPath bool) (string, error) {
-	configDir, err := utils.GetConfigDir(requireValidPath)
-	if err != nil || configDir == "" {
-		return "", err
-	}
-	return filepath.Join(configDir, "internal-dns"), nil
-}
+const internalDNSMarker = "internal-dns"
 
 func resolveInternalDNS(c *cli.Context) bool {
 	if c.IsSet("internal-dns") || c.Bool("remember") {
 		return c.Bool("internal-dns")
 	}
-	configFile, err := getInternalDNSConfigFile(false)
-	if err != nil || configFile == "" {
-		return false
-	}
-	return utils.Exists(configFile)
+	dir, err := utils.GetConfigDir(false)
+	return err == nil && dir != "" && utils.Exists(filepath.Join(dir, internalDNSMarker))
 }
 
 func applyInternalDNS(c *cli.Context) {
 	models.INTERNAL_DNS = resolveInternalDNS(c)
 	log.Trace("Using internal DNS: ", models.INTERNAL_DNS)
-}
-
-func saveInternalDNSConfigFile(configFile string, enabled bool) error {
-	if configFile == "" {
-		return nil
-	}
-	if enabled {
-		return writePrivateConfigFile(configFile, nil)
-	}
-	if err := os.Remove(configFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
-}
-
-func saveInternalDNSConfig(enabled bool) error {
-	configFile, err := getInternalDNSConfigFile(enabled)
-	if err != nil {
-		return err
-	}
-	return saveInternalDNSConfigFile(configFile, enabled)
 }
 
 func determinePass(c *cli.Context) (pass string) {
@@ -652,6 +623,13 @@ func applyRememberedBoolFlags(c *cli.Context, options, remembered *croc.Options,
 			*f.field(options) = *f.field(remembered)
 		}
 	}
+}
+
+func relayAddressForConfig(address, defaultAddress string) string {
+	if address == defaultAddress {
+		return "default"
+	}
+	return "non-default: " + address
 }
 
 func resolveRelayAddress(current, saved string) string {
@@ -1048,8 +1026,11 @@ Or you can go back to the classic croc behavior by enabling classic mode:
 		return
 	}
 
-	// save the config
-	saveConfig(c, crocOptions)
+	if c.Bool("remember") {
+		if err := saveRememberedOptions(c, getSendConfigFile(true), crocOptions); err != nil {
+			log.Error(err)
+		}
+	}
 	err = cr.Send(minimalFileInfos, emptyFoldersToTransfer, totalNumberFolders)
 	clearBestPublicRelayOnSendError(generatedPublicCode, err)
 	return
@@ -1140,40 +1121,31 @@ func writePrivateConfigFile(name string, data []byte) (err error) {
 	return err
 }
 
-func saveConfig(c *cli.Context, crocOptions croc.Options) {
-	if c.Bool("remember") {
-		configFile := getSendConfigFile(true)
-		log.Debug("saving config file")
-		var bConfig []byte
-		// if the code wasn't set, don't save it
-		if c.String("code") == "" {
-			crocOptions.SharedSecret = ""
-		}
-		if c.String("relay") != models.DEFAULT_RELAY {
-			crocOptions.RelayAddress = "non-default: " + c.String("relay")
-		} else {
-			crocOptions.RelayAddress = "default"
-		}
-		if c.String("relay6") != models.DEFAULT_RELAY6 {
-			crocOptions.RelayAddress6 = "non-default: " + c.String("relay6")
-		} else {
-			crocOptions.RelayAddress6 = "default"
-		}
-		bConfig, err := json.MarshalIndent(crocOptions, "", "    ")
-		if err != nil {
-			log.Error(err)
-			return
-		}
-		err = writePrivateConfigFile(configFile, bConfig)
-		if err != nil {
-			log.Error(err)
-			return
-		}
-		log.Debugf("wrote %s", configFile)
-		if err = saveInternalDNSConfig(c.Bool("internal-dns")); err != nil {
-			log.Error(err)
-		}
+// Save a copy so the relay settings and code used by the transfer stay intact.
+func saveRememberedOptions(c *cli.Context, configFile string, options croc.Options) error {
+	if options.IsSender && c.String("code") == "" {
+		options.SharedSecret = ""
 	}
+	options.RelayAddress = relayAddressForConfig(c.String("relay"), models.DEFAULT_RELAY)
+	options.RelayAddress6 = relayAddressForConfig(c.String("relay6"), models.DEFAULT_RELAY6)
+	data, err := json.MarshalIndent(options, "", "    ")
+	if err != nil {
+		return err
+	}
+	if err := writePrivateConfigFile(configFile, data); err != nil {
+		return err
+	}
+	log.Debugf("wrote %s", configFile)
+
+	// Both commands share the marker next to their JSON files.
+	marker := filepath.Join(filepath.Dir(configFile), internalDNSMarker)
+	if c.Bool("internal-dns") {
+		return writePrivateConfigFile(marker, nil)
+	}
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // Only a bare code passed on the command line is subject to the Unix
@@ -1202,8 +1174,8 @@ func receive(c *cli.Context) (err error) {
 	if mode == pakekey.ModePQ && c.IsSet("curve") {
 		return errors.New("--curve is only available with --pake spake2; pq uses the fixed P-384/ML-KEM-1024 suite")
 	}
-	rememberedConfigFile, _ := getReceiveConfigFile(false)
-	finishVersionCheck := startTransferVersionCheck(c, rememberedConfigFile)
+	configFile, _ := getReceiveConfigFile(false)
+	finishVersionCheck := startTransferVersionCheck(c, configFile)
 	defer finishVersionCheck()
 
 	comm.Socks5Proxy = c.String("socks5")
@@ -1278,31 +1250,20 @@ Run croc with no argument and paste the link at the prompt, or use:
 	setDebugLevel(c)
 
 	doRemember := c.Bool("remember")
-	configFile, err := getReceiveConfigFile(doRemember)
-	if err != nil && doRemember {
-		return
-	}
-	var internalDNSFile string
-	if doRemember {
-		if abs, absErr := filepath.Abs(configFile); absErr == nil {
-			configFile = abs
-		}
-		internalDNSFile, err = getInternalDNSConfigFile(c.Bool("internal-dns"))
-		if err != nil {
-			return
-		}
-		if internalDNSFile != "" {
-			if abs, absErr := filepath.Abs(internalDNSFile); absErr == nil {
-				internalDNSFile = abs
-			}
-		}
-	}
 	var rememberedOptions croc.Options
-	if b, errOpen := os.ReadFile(configFile); errOpen == nil && !doRemember {
-		err = json.Unmarshal(b, &rememberedOptions)
+	if doRemember {
+		// Resolve relative config paths before --out changes the working directory.
+		configFile, err = getReceiveConfigFile(true)
 		if err != nil {
-			log.Error(err)
-			return
+			return err
+		}
+		configFile, err = filepath.Abs(configFile)
+		if err != nil {
+			return err
+		}
+	} else if b, errOpen := os.ReadFile(configFile); errOpen == nil {
+		if err := json.Unmarshal(b, &rememberedOptions); err != nil {
+			return err
 		}
 		applyRememberedCommonOptions(c, &crocOptions, &rememberedOptions)
 	}
@@ -1358,34 +1319,9 @@ Run croc with no argument and paste the link at the prompt, or use:
 		return
 	}
 
-	// save the config
 	if doRemember {
-		log.Debug("saving config file")
-		var bConfig []byte
-		if c.String("relay") != models.DEFAULT_RELAY {
-			crocOptions.RelayAddress = "non-default: " + c.String("relay")
-		} else {
-			crocOptions.RelayAddress = "default"
-		}
-		if c.String("relay6") != models.DEFAULT_RELAY6 {
-			crocOptions.RelayAddress6 = "non-default: " + c.String("relay6")
-		} else {
-			crocOptions.RelayAddress6 = "default"
-		}
-		bConfig, err = json.MarshalIndent(crocOptions, "", "    ")
-		if err != nil {
-			log.Error(err)
-			return
-		}
-		err = writePrivateConfigFile(configFile, bConfig)
-		if err != nil {
-			log.Error(err)
-			return
-		}
-		log.Debugf("wrote %s", configFile)
-		if err = saveInternalDNSConfigFile(internalDNSFile, c.Bool("internal-dns")); err != nil {
-			log.Error(err)
-			return
+		if err := saveRememberedOptions(c, configFile, crocOptions); err != nil {
+			return err
 		}
 	}
 

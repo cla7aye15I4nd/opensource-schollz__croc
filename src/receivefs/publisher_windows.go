@@ -5,8 +5,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-
-	"golang.org/x/sys/windows"
 )
 
 // Publisher publishes several staged files. A hard link followed by a delete
@@ -41,15 +39,9 @@ func (p *Publisher) Publish(staged, destination string) error {
 	if err = p.pin(&p.to, filepath.Dir(newClean)); err != nil {
 		return err
 	}
-	err = renameNoReplace(windows.Handle(p.from.file.Fd()), filepath.Base(oldClean), windows.Handle(p.to.file.Fd()), filepath.Base(newClean))
-	if err == nil {
-		return nil
-	}
-	if status, ok := err.(windows.NTStatus); ok {
-		err = status.Errno()
-	}
-	if errors.Is(err, fs.ErrExist) {
-		return &os.LinkError{Op: "rename", Old: staged, New: destination, Err: err}
+	err = renameNoReplace(p.from.file, oldClean, p.to.file, newClean)
+	if err == nil || errors.Is(err, fs.ErrExist) {
+		return err
 	}
 	// Some filesystems, such as network shares, reject renames relative to a
 	// directory handle. Nothing has moved, so use the ordinary checked path.

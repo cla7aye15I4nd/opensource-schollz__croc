@@ -627,6 +627,8 @@ func TestNoUpdateCheck(t *testing.T) {
 }
 
 func TestRememberedConfigFields(t *testing.T) {
+	unsetEnv(t, "CROC_RELAY6")
+	const secret = "1234-remember-test"
 	file := filepath.Join(t.TempDir(), "file.txt")
 	if err := os.WriteFile(file, []byte("data"), 0o600); err != nil {
 		t.Fatal(err)
@@ -638,17 +640,18 @@ func TestRememberedConfigFields(t *testing.T) {
 		"--relay", "127.0.0.1:1", "--ip", "127.0.0.1:1",
 	}
 	for _, test := range []struct {
-		config string
-		args   []string
+		config     string
+		args       []string
+		wantSecret string
 	}{
 		{config: "send.json", args: append(args, "send", "--no-local", file)},
-		{config: "receive.json", args: args},
+		{config: "receive.json", args: args, wantSecret: secret},
 	} {
 		t.Run(test.config, func(t *testing.T) {
 			configDir := t.TempDir()
 			t.Setenv("CROC_CONFIG_DIR", configDir)
 			t.Setenv("CROC_DO_CHECK", "")
-			t.Setenv("CROC_SECRET", "1234-remember-test")
+			t.Setenv("CROC_SECRET", secret)
 			t.Setenv("CROC_STORE_TOKEN", "")
 			app := newApp()
 			app.Writer = io.Discard
@@ -660,11 +663,18 @@ func TestRememberedConfigFields(t *testing.T) {
 				t.Fatal(err)
 			}
 			var remembered struct {
-				NoUpdateCheck bool
-				IP            *string
+				NoUpdateCheck                             bool
+				SharedSecret, RelayAddress, RelayAddress6 string
+				IP                                        *string
 			}
 			if err := json.Unmarshal(b, &remembered); err != nil {
 				t.Fatal(err)
+			}
+			if remembered.SharedSecret != test.wantSecret {
+				t.Errorf("%s saved an unexpected transfer code", test.config)
+			}
+			if remembered.RelayAddress != "non-default: 127.0.0.1:1" || remembered.RelayAddress6 != "default" {
+				t.Errorf("%s saved relay settings %q, %q", test.config, remembered.RelayAddress, remembered.RelayAddress6)
 			}
 			if remembered.IP != nil {
 				t.Errorf("%s saved the per-transfer sender IP", test.config)

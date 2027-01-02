@@ -164,6 +164,37 @@ func TestUploadReplacesUnicodeSpacesInNames(t *testing.T) {
 	assert.ErrorContains(t, err, "duplicate stored-transfer filename")
 }
 
+func requireChangedUploadRevoked(t *testing.T, client *Client, result UploadResult, uploadErr error) {
+	t.Helper()
+	require.ErrorContains(t, uploadErr, "source changed")
+	_, _, err := client.Inspect(t.Context(), result.Share)
+	var httpErr *HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	require.Equal(t, http.StatusGone, httpErr.StatusCode)
+}
+
+func TestStoredUploadRejectsGrowthAfterFirstChunk(t *testing.T) {
+	client, origin := testStack(t)
+	source := filepath.Join(t.TempDir(), "data")
+	require.NoError(t, os.WriteFile(source, make([]byte, storecrypto.ChunkSize+1), 0o600))
+
+	// Grow the file after the initial check. All planned reads can still
+	// succeed, so only the final check after the workers finish catches it.
+	var grew bool
+	var growErr error
+	result, err := client.Upload(t.Context(), origin, []string{source}, Callbacks{
+		Progress: func(p Progress) {
+			if p.FileBytes < p.FileSize {
+				growErr = os.Truncate(source, p.FileSize+1)
+				grew = true
+			}
+		},
+	})
+	require.True(t, grew)
+	require.NoError(t, growErr)
+	requireChangedUploadRevoked(t, client, result, err)
+}
+
 func TestUploadRejectsSourceChangedAfterHashing(t *testing.T) {
 	client, origin := testStack(t)
 	for _, test := range []struct {
@@ -187,11 +218,7 @@ func TestUploadRejectsSourceChangedAfterHashing(t *testing.T) {
 				}
 			}})
 			require.True(t, changed)
-			require.ErrorContains(t, err, "source changed")
-			_, _, err = client.Inspect(t.Context(), result.Share)
-			var httpErr *HTTPError
-			require.ErrorAs(t, err, &httpErr)
-			require.Equal(t, http.StatusGone, httpErr.StatusCode)
+			requireChangedUploadRevoked(t, client, result, err)
 		})
 	}
 }
@@ -224,12 +251,8 @@ func TestStoredUploadRejectsReplacedSource(t *testing.T) {
 				Progress: func(Progress) { chunkSent = true },
 			})
 			require.True(t, replaced)
-			require.ErrorContains(t, err, "source changed")
 			require.False(t, chunkSent)
-			_, _, err = client.Inspect(t.Context(), result.Share)
-			var httpErr *HTTPError
-			require.ErrorAs(t, err, &httpErr)
-			require.Equal(t, http.StatusGone, httpErr.StatusCode)
+			requireChangedUploadRevoked(t, client, result, err)
 		})
 	}
 }

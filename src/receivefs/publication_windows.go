@@ -26,19 +26,25 @@ func (r *Root) publishAfterLinkError(staged, destination string, linkErr error) 
 		return err
 	}
 	defer dir.Close()
-	err = renameNoReplace(windows.Handle(dir.Fd()), filepath.Base(staged), windows.Handle(dir.Fd()), filepath.Base(destination))
-	if err != nil {
-		if status, ok := err.(windows.NTStatus); ok {
-			err = status.Errno()
-		}
-		return &os.LinkError{Op: "rename", Old: staged, New: destination, Err: err}
-	}
-	return nil
+	return renameNoReplace(dir, staged, dir, destination)
 }
 
-// renameNoReplace moves a regular file between two pinned directories. It fails
-// if the destination name exists or the source is itself a link.
-func renameNoReplace(fromParent windows.Handle, from string, toParent windows.Handle, to string) error {
+// renameNoReplace resolves only the last component of each path. The callers
+// have already opened and pinned both parent directories.
+func renameNoReplace(fromDir *os.File, staged string, toDir *os.File, destination string) error {
+	err := renameRelative(windows.Handle(fromDir.Fd()), filepath.Base(staged),
+		windows.Handle(toDir.Fd()), filepath.Base(destination))
+	if err == nil {
+		return nil
+	}
+	if status, ok := err.(windows.NTStatus); ok {
+		err = status.Errno()
+	}
+	return &os.LinkError{Op: "rename", Old: staged, New: destination, Err: err}
+}
+
+// renameRelative fails if the destination exists or the source is a link.
+func renameRelative(fromParent windows.Handle, from string, toParent windows.Handle, to string) error {
 	name, err := windows.NewNTUnicodeString(from)
 	if err != nil {
 		return err
